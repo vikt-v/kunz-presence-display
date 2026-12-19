@@ -37,11 +37,16 @@
 #include <Preferences.h>
 #include <WebServer.h>
 #include <ArduinoOTA.h>
+#include <Update.h>
 #include <time.h>
 #include <TFT_eSPI.h>
 #include <XPT2046_Touchscreen.h>
 #include <UniversalTelegramBot.h>
 #include <ArduinoJson.h>
+
+#ifndef KUNZ_FW
+#define KUNZ_FW "unknown"           // set by kunz_version.py (git describe)
+#endif
 
 // ─────────────────────────────────────────────
 // USER CONFIGURATION (compile-time defaults)
@@ -55,6 +60,13 @@ const char* WIFI_PASSWORD = "kunzkunz";
 #define DEFAULT_CHAT_ID    ""
 #define DEFAULT_MSG_ON     "Place is now open!"
 #define DEFAULT_MSG_OFF    "Place is closed :("
+
+// Default Cloudflare Queue settings (overridden by NVS / web config)
+// Queue HTTP endpoint: https://api.cloudflare.com/client/v4/accounts/{id}/queues/{id}/messages
+#define DEFAULT_CF_QUEUE_URL  ""
+#define DEFAULT_CF_API_TOKEN  ""
+#define DEFAULT_CF_QUEUE_SEC  60   // periodic status publish interval in seconds
+#define DEFAULT_CF_SVC_NAME   "presence-sensor"   // kunz.im (vikt-v/kunz-site) dispatches on this name
 
 // NTP timezone — seconds east of UTC
 //   UTC+0  London winter:  0
@@ -119,7 +131,7 @@ const char* NTP_SERVER     = "pool.ntp.org";
 char     cfgWifiSsid[64];
 char     cfgWifiPass[64];
 char     cfgBotToken[128];
-char     cfgChatId[32];
+char     cfgChatIds[256]; // comma-separated list of chat IDs
 char     cfgMsgOn[128];
 char     cfgMsgOff[128];
 uint8_t  cfgBtnPin    = DEFAULT_BTN_PIN;
@@ -127,6 +139,10 @@ uint32_t cfgBlDimMs   = DEFAULT_BL_DIM_AFTER_MS;
 uint8_t  cfgBlFull    = DEFAULT_BL_FULL;
 uint8_t  cfgBlDim     = DEFAULT_BL_DIM;
 char     cfgApPass[16]; // random AP password, generated once and stored in NVS
+char     cfgCfQueueUrl[192]; // Cloudflare Queue HTTP endpoint URL (empty = disabled)
+char     cfgCfApiToken[72];  // Cloudflare API token with Queue write permission
+uint32_t cfgCfQueueSec = DEFAULT_CF_QUEUE_SEC; // periodic publish interval (seconds)
+char     cfgCfSvcName[64];   // service/device label included in every queue message
 
 // ── Objects ───────────────────────────────────
 TFT_eSPI tft;
@@ -151,6 +167,62 @@ static char prevTime[12]    = "";
 static char prevDate[16]    = "";
 static char prevElapsed[32] = "";
 
+// ── Kunz extras: printer status, "open until", closing message, still-open reminder ──
+#define MAX_PRINTERS 3
+#define KX_DEFAULT_PRINTERS  "Trident=trident.kunz.im\nVoron 2.4=voron24.kunz.im\nVoron 0=voron0.kunz.im"
+#define KX_DEFAULT_CLOSEMSG "Before you leave: printers and lights off, windows closed, door locked. Thanks!"
+#define KX_DEFAULT_REMIND_HR 1          // 01:00; -1 = off
+#define Y_PRN_TOP     126               // printer panel: 3 rows of 26 px
+#define PRN_ROW_H      26
+#define COL_WARN      0xFB20            // orange
+
+struct PrinterInfo {
+  char  name[16];
+  char  host[48];
+  char  state[12];     // printing / paused / complete / standby / error / cancelled / offline / klipper
+  float progress;      // 0..1
+  long  leftMin;       // estimated minutes left, -1 unknown
+  float nozzle, bed;   // °C
+  float nozzleT, bedT; // targets
+  bool  polled;
+};
+PrinterInfo printers[MAX_PRINTERS];
+int  printerCount  = 0;
+char cfgPrinters[200];
+char cfgCloseMsg[200];
+int  cfgRemindHour = KX_DEFAULT_REMIND_HR;
+
+// "open until …": a time, a part of the day, or "late"; expires at untilEpoch
+enum UntilKind { UK_NONE, UK_TIME, UK_MORNING, UK_AFTERNOON, UK_EVENING, UK_LATE };
+UntilKind untilKind  = UK_NONE;
+int       untilMin   = 0;     // HH*60+MM shown for UK_TIME
+time_t    untilEpoch = 0;     // when the choice runs out (0 = until the switch goes CLOSED)
+int       pickMin[3];         // picker: times 2 h apart from now
+time_t    pickEpoch[3];
+int       pickCount  = 0;
+UntilKind pickPeriod = UK_LATE;
+int       customMin  = 0;     // custom time, minutes from today's midnight (may pass 1440)
+bool          awayActive  = false;   // "back in …": someone stepped out, space still OPEN
+unsigned long awayUntilMs = 0;       // millis() when they are due back
+char          awayAt[8]   = "";      // "19:05" (empty without a clock)
+int           awayMins    = 0;
+int  remindedYday  = -1;   // day of year the reminder was sent (once per night)
+
+enum UiMode { UI_MAIN, UI_PICKER, UI_CUSTOM, UI_CLOSING, UI_REMINDER };
+UiMode uiMode = UI_MAIN;
+unsigned long uiModeAt = 0;
+bool dimmed = false;
+
+void loadExtras();
+void saveExtras(const String& printersTxt, const String& closeMsgTxt, int remindHr);
+void drawPrinterPanel();
+void drawPrinterRow(int i);
+void drawUntilLabel();
+void exitToMain();
+String currentNote();
+void kunzExtrasTick();
+void onToggled(bool nowOpen);
+
 // ─────────────────────────────────────────────
 // Telegram config — NVS persistence
 // ─────────────────────────────────────────────
@@ -159,21 +231,25 @@ void loadConfig() {
   prefs.begin("tgcfg", /*readOnly=*/true);
   String wifiSsid = prefs.getString("wifiSsid",  WIFI_SSID);
   String wifiPass = prefs.getString("wifiPass",  WIFI_PASSWORD);
-  String token  = prefs.getString("botToken",  DEFAULT_BOT_TOKEN);
-  String chatId = prefs.getString("chatId",    DEFAULT_CHAT_ID);
-  String msgOn  = prefs.getString("msgOn",     DEFAULT_MSG_ON);
+  String token    = prefs.getString("botToken",  DEFAULT_BOT_TOKEN);
+  String chatIds  = prefs.getString("chatId",    DEFAULT_CHAT_ID);
+  String msgOn    = prefs.getString("msgOn",     DEFAULT_MSG_ON);
   String msgOff = prefs.getString("msgOff",    DEFAULT_MSG_OFF);
   cfgBtnPin   = (uint8_t)  prefs.getUInt("btnPin",   DEFAULT_BTN_PIN);
   cfgBlDimMs  = (uint32_t) prefs.getUInt("blDimMs",  DEFAULT_BL_DIM_AFTER_MS);
   cfgBlFull   = (uint8_t)  prefs.getUInt("blFull",   DEFAULT_BL_FULL);
   cfgBlDim    = (uint8_t)  prefs.getUInt("blDim",    DEFAULT_BL_DIM);
   String apPass = prefs.getString("apPass", "");
+  String cfQueueUrl = prefs.getString("cfQueueUrl", DEFAULT_CF_QUEUE_URL);
+  String cfApiToken = prefs.getString("cfApiToken", DEFAULT_CF_API_TOKEN);
+  cfgCfQueueSec     = prefs.getUInt("cfQueueSec",  DEFAULT_CF_QUEUE_SEC);
+  String cfSvcName  = prefs.getString("cfSvcName",  DEFAULT_CF_SVC_NAME);
   prefs.end();
   wifiSsid.toCharArray(cfgWifiSsid, sizeof(cfgWifiSsid));
   wifiPass.toCharArray(cfgWifiPass, sizeof(cfgWifiPass));
-  token.toCharArray(cfgBotToken, sizeof(cfgBotToken));
-  chatId.toCharArray(cfgChatId,  sizeof(cfgChatId));
-  msgOn.toCharArray(cfgMsgOn,    sizeof(cfgMsgOn));
+  token.toCharArray(cfgBotToken,   sizeof(cfgBotToken));
+  chatIds.toCharArray(cfgChatIds,  sizeof(cfgChatIds));
+  msgOn.toCharArray(cfgMsgOn,      sizeof(cfgMsgOn));
   msgOff.toCharArray(cfgMsgOff,  sizeof(cfgMsgOff));
 
   if (apPass.length() == 0) {
@@ -190,17 +266,23 @@ void loadConfig() {
     Serial.printf("[CFG] Generated new AP password: %s\n", newPass);
   }
   apPass.toCharArray(cfgApPass, sizeof(cfgApPass));
+  cfQueueUrl.toCharArray(cfgCfQueueUrl, sizeof(cfgCfQueueUrl));
+  cfApiToken.toCharArray(cfgCfApiToken, sizeof(cfgCfApiToken));
+  cfSvcName.toCharArray(cfgCfSvcName,  sizeof(cfgCfSvcName));
 
-  Serial.printf("[CFG] wifiSsid=%s  botToken=%s  chatId=%s  btnPin=%u  blDimMs=%u  blFull=%u  blDim=%u\n",
-                cfgWifiSsid, cfgBotToken, cfgChatId, cfgBtnPin, cfgBlDimMs, cfgBlFull, cfgBlDim);
+  Serial.printf("[CFG] wifiSsid=%s  botToken=%s  chatIds=%s  btnPin=%u  blDimMs=%u  blFull=%u  blDim=%u\n",
+                cfgWifiSsid, cfgBotToken, cfgChatIds, cfgBtnPin, cfgBlDimMs, cfgBlFull, cfgBlDim);
   Serial.printf("[CFG] msgOn=%s  msgOff=%s\n", cfgMsgOn, cfgMsgOff);
+  loadExtras();
 }
 
 void saveConfig(const char* wifiSsid, const char* wifiPass,
                 const char* token, const char* chatId,
                 const char* msgOn, const char* msgOff,
                 uint8_t btnPin, uint32_t blDimMs,
-                uint8_t blFull, uint8_t blDim) {
+                uint8_t blFull, uint8_t blDim,
+                const char* cfQueueUrl, const char* cfApiToken,
+                uint32_t cfQueueSec, const char* cfSvcName) {
   prefs.begin("tgcfg", /*readOnly=*/false);
   prefs.putString("wifiSsid",  wifiSsid);
   prefs.putString("wifiPass",  wifiPass);
@@ -212,10 +294,16 @@ void saveConfig(const char* wifiSsid, const char* wifiPass,
   prefs.putUInt("blDimMs",     blDimMs);
   prefs.putUInt("blFull",      blFull);
   prefs.putUInt("blDim",       blDim);
+  prefs.putString("cfQueueUrl", cfQueueUrl);
+  prefs.putString("cfApiToken", cfApiToken);
+  prefs.putUInt("cfQueueSec",   cfQueueSec);
+  prefs.putString("cfSvcName",  cfSvcName);
   prefs.end();
   Serial.printf("[CFG] Saved wifiSsid=%s  botToken=%s  chatId=%s  btnPin=%u  blDimMs=%u  blFull=%u  blDim=%u\n",
                 wifiSsid, token, chatId, btnPin, blDimMs, blFull, blDim);
   Serial.printf("[CFG] Saved msgOn=%s  msgOff=%s\n", msgOn, msgOff);
+  Serial.printf("[CFG] Saved cfQueueUrl=%s  cfQueueSec=%u  cfSvcName=%s\n",
+                cfQueueUrl, cfQueueSec, cfSvcName);
 }
 
 // ─────────────────────────────────────────────
@@ -238,9 +326,10 @@ static const char CONFIG_HTML[] PROGMEM = R"rawhtml(<!DOCTYPE html>
      border-bottom:1px solid #333;padding-bottom:.5rem}
   label{display:block;margin-bottom:.3rem;font-size:.85rem;color:#aaa}
   .hint{font-size:.75rem;color:#555;margin-top:-.1rem;margin-bottom:1rem}
-  input{width:100%;box-sizing:border-box;padding:.6rem .8rem;border-radius:6px;
+  input,textarea{width:100%;box-sizing:border-box;padding:.6rem .8rem;border-radius:6px;
         border:1px solid #444;background:#111;color:#eee;font-size:.95rem;margin-bottom:.4rem}
-  input:focus{outline:none;border-color:#4af}
+  input:focus,textarea:focus{outline:none;border-color:#4af}
+  textarea{resize:vertical;font-family:monospace;font-size:.85rem}
   .row{display:flex;gap:.75rem}
   .row input{margin-bottom:.4rem}
   .mb{margin-bottom:1.2rem}
@@ -267,9 +356,10 @@ static const char CONFIG_HTML[] PROGMEM = R"rawhtml(<!DOCTYPE html>
     <input id="tok" name="botToken" type="text" autocomplete="off"
            placeholder="1234567890:AAB..." value="%TOKEN%">
     <p class="hint">Obtain from @BotFather on Telegram</p>
-    <label for="cid">Chat ID</label>
-    <input id="cid" name="chatId" type="text" autocomplete="off"
-           placeholder="123456789" value="%CHATID%" class="mb">
+    <label for="cid">Chat IDs (one per line)</label>
+    <textarea id="cid" name="chatId" rows="3" autocomplete="off"
+              placeholder="123456789&#10;-987654321&#10;-1001234567890">%CHATID%</textarea>
+    <p class="hint">Enter one chat ID per line — group IDs start with -, channel IDs start with -100</p>
     <label for="mon">Open message</label>
     <input id="mon" name="msgOn" type="text" autocomplete="off"
            placeholder="&#x1F7E2; Place is now open!" value="%MSGON%">
@@ -305,24 +395,63 @@ static const char CONFIG_HTML[] PROGMEM = R"rawhtml(<!DOCTYPE html>
       </div>
     </div>
 
+    <h2>Cloudflare Queue</h2>
+    <label for="cfsvc">Service name</label>
+    <input id="cfsvc" name="cfSvcName" type="text" autocomplete="off"
+           placeholder="presence-display" value="%CFSVNAME%">
+    <p class="hint">Identifies this device in queue messages — useful when multiple devices share one queue</p>
+    <label for="cfurl">Queue URL</label>
+    <input id="cfurl" name="cfQueueUrl" type="text" autocomplete="off"
+           placeholder="https://api.cloudflare.com/client/v4/accounts/.../queues/.../messages/batch"
+           value="%CFQUEUEURL%">
+    <p class="hint">Leave blank to disable. Paste full endpoint URL from CF dashboard.</p>
+    <label for="cftoken">API Token</label>
+    <input id="cftoken" name="cfApiToken" type="password" autocomplete="off"
+           placeholder="CF API token with Queue write permission" value="%CFAPITOKEN%">
+    <p class="hint">Create at dash.cloudflare.com &rarr; My Profile &rarr; API Tokens</p>
+    <label for="cfinterval">Publish interval (seconds)</label>
+    <input id="cfinterval" name="cfQueueSec" type="number" min="10" max="3600"
+           value="%CFQUEUESEC%" class="mb">
+    <p class="hint">How often to periodically push status (10&ndash;3600 s). Also sent immediately on toggle.</p>
+
+    <h2>Kunz extras</h2>
+    <label for="kxp">Printers on the idle screen (Name=host, one per line, max 3)</label>
+    <textarea id="kxp" name="kxPrinters" rows="3" autocomplete="off">%KXPRINTERS%</textarea>
+    <p class="hint">Mainsail/Moonraker hosts on this network, e.g. Trident=trident.kunz.im</p>
+    <label for="kxc">Closing message</label>
+    <textarea id="kxc" name="kxMessage" rows="3" maxlength="199" autocomplete="off">%KXMESSAGE%</textarea>
+    <p class="hint">Shown when the switch goes to CLOSED, below live warnings for printers still running or hot. Wraps to fit; a new line starts a new line.</p>
+    <label for="kxr">Still-open reminder at (hour 0&ndash;23, empty = off)</label>
+    <input id="kxr" name="kxRemindHr" type="number" min="0" max="23" value="%KXREMINDHR%" class="mb">
+    <p class="hint">If still OPEN at this hour: the screen blinks and the first chat gets &ldquo;still open?&rdquo;</p>
+
     <button type="submit">Save &amp; Restart</button>
   </form>
+  <p class="hint">Firmware %KUNZFW% &middot; <a href="/update">update over Wi-Fi</a></p>
 </div>
 </body>
 </html>)rawhtml";
 
 void handleConfigRoot() {
   String page = FPSTR(CONFIG_HTML);
+  page.replace("%KUNZFW%", KUNZ_FW);
   page.replace("%WIFISSID%", String(cfgWifiSsid));
   page.replace("%WIFIPASS%", String(cfgWifiPass));
   page.replace("%TOKEN%",   String(cfgBotToken));
-  page.replace("%CHATID%",  String(cfgChatId));
+  { String ids = String(cfgChatIds); ids.replace(",", "\n"); page.replace("%CHATID%", ids); }
   page.replace("%MSGON%",   String(cfgMsgOn));
   page.replace("%MSGOFF%",  String(cfgMsgOff));
   page.replace("%BTNPIN%",  String(cfgBtnPin));
   page.replace("%BLDIMSEC%", String(cfgBlDimMs / 1000));
-  page.replace("%BLFULL%",  String(cfgBlFull));
-  page.replace("%BLDIM%",   String(cfgBlDim));
+  page.replace("%BLFULL%",     String(cfgBlFull));
+  page.replace("%BLDIM%",      String(cfgBlDim));
+  page.replace("%CFSVNAME%",   String(cfgCfSvcName));
+  page.replace("%CFQUEUEURL%", String(cfgCfQueueUrl));
+  page.replace("%CFAPITOKEN%", String(cfgCfApiToken));
+  page.replace("%CFQUEUESEC%", String(cfgCfQueueSec));
+  page.replace("%KXPRINTERS%",  String(cfgPrinters));
+  page.replace("%KXMESSAGE%", String(cfgCloseMsg));
+  page.replace("%KXREMINDHR%",  cfgRemindHour >= 0 ? String(cfgRemindHour) : String(""));
   webServer.send(200, "text/html", page);
 }
 
@@ -331,24 +460,48 @@ void handleConfigSave() {
       !webServer.hasArg("botToken") || !webServer.hasArg("chatId") ||
       !webServer.hasArg("msgOn")    || !webServer.hasArg("msgOff") ||
       !webServer.hasArg("btnPin")   || !webServer.hasArg("blDimSec") ||
-      !webServer.hasArg("blFull")   || !webServer.hasArg("blDim")) {
+      !webServer.hasArg("blFull")   || !webServer.hasArg("blDim")   ||
+      !webServer.hasArg("cfQueueSec")) {
     webServer.send(400, "text/plain", "Missing fields");
     return;
   }
 
-  String wifiSsid = webServer.arg("wifiSsid");
-  String wifiPass = webServer.arg("wifiPass");
-  String token    = webServer.arg("botToken");
-  String chatId   = webServer.arg("chatId");
-  String msgOn    = webServer.arg("msgOn");
-  String msgOff   = webServer.arg("msgOff");
-  String btnPinS  = webServer.arg("btnPin");
-  String dimSecS  = webServer.arg("blDimSec");
-  String blFullS  = webServer.arg("blFull");
-  String blDimS   = webServer.arg("blDim");
+  String wifiSsid   = webServer.arg("wifiSsid");
+  String wifiPass   = webServer.arg("wifiPass");
+  String token      = webServer.arg("botToken");
+  String msgOn      = webServer.arg("msgOn");
+  String msgOff     = webServer.arg("msgOff");
+  String btnPinS    = webServer.arg("btnPin");
+  String dimSecS    = webServer.arg("blDimSec");
+  String blFullS    = webServer.arg("blFull");
+  String blDimS     = webServer.arg("blDim");
+  String cfQueueUrl  = webServer.hasArg("cfQueueUrl") ? webServer.arg("cfQueueUrl") : "";
+  String cfApiToken  = webServer.hasArg("cfApiToken") ? webServer.arg("cfApiToken") : "";
+  String cfQueueSecS = webServer.arg("cfQueueSec");
+  String cfSvcName   = webServer.hasArg("cfSvcName")  ? webServer.arg("cfSvcName")  : DEFAULT_CF_SVC_NAME;
   wifiSsid.trim(); wifiPass.trim();
-  token.trim(); chatId.trim(); msgOn.trim(); msgOff.trim();
+  token.trim(); msgOn.trim(); msgOff.trim();
   btnPinS.trim(); dimSecS.trim(); blFullS.trim(); blDimS.trim();
+  cfQueueUrl.trim(); cfApiToken.trim(); cfQueueSecS.trim(); cfSvcName.trim();
+  if (cfSvcName.length() == 0) cfSvcName = DEFAULT_CF_SVC_NAME;
+
+  // Normalize textarea: CRLF/CR → comma-separated, skip blank lines
+  String chatIdRaw = webServer.arg("chatId");
+  chatIdRaw.replace("\r\n", "\n");
+  chatIdRaw.replace("\r", "\n");
+  String chatId = "";
+  int pos = 0;
+  while (pos <= (int)chatIdRaw.length()) {
+    int nl = chatIdRaw.indexOf('\n', pos);
+    String line = chatIdRaw.substring(pos, nl == -1 ? chatIdRaw.length() : nl);
+    line.trim();
+    if (line.length() > 0) {
+      if (chatId.length() > 0) chatId += ",";
+      chatId += line;
+    }
+    if (nl == -1) break;
+    pos = nl + 1;
+  }
 
   if (wifiSsid.length() == 0 ||
       token.length() == 0 || chatId.length() == 0 ||
@@ -358,17 +511,24 @@ void handleConfigSave() {
     webServer.send(400, "text/plain", "Fields must not be empty (WiFi password may be blank)");
     return;
   }
+  if (cfQueueUrl.length() > 0 && cfApiToken.length() == 0) {
+    webServer.send(400, "text/plain", "API Token required when Queue URL is set");
+    return;
+  }
   if (wifiSsid.length() >= sizeof(cfgWifiSsid) || wifiPass.length() >= sizeof(cfgWifiPass) ||
-      token.length() >= sizeof(cfgBotToken) || chatId.length() >= sizeof(cfgChatId) ||
-      msgOn.length() >= sizeof(cfgMsgOn)    || msgOff.length() >= sizeof(cfgMsgOff)) {
+      token.length() >= sizeof(cfgBotToken) || chatId.length() >= sizeof(cfgChatIds) ||
+      msgOn.length() >= sizeof(cfgMsgOn)    || msgOff.length() >= sizeof(cfgMsgOff) ||
+      cfQueueUrl.length() >= sizeof(cfgCfQueueUrl) || cfApiToken.length() >= sizeof(cfgCfApiToken) ||
+      cfSvcName.length() >= sizeof(cfgCfSvcName)) {
     webServer.send(400, "text/plain", "Value too long");
     return;
   }
 
-  int btnPin  = btnPinS.toInt();
-  int dimSec  = dimSecS.toInt();
-  int blFull  = blFullS.toInt();
-  int blDim   = blDimS.toInt();
+  int btnPin    = btnPinS.toInt();
+  int dimSec    = dimSecS.toInt();
+  int blFull    = blFullS.toInt();
+  int blDim     = blDimS.toInt();
+  int cfQueueSec = cfQueueSecS.length() > 0 ? cfQueueSecS.toInt() : DEFAULT_CF_QUEUE_SEC;
   if (btnPin < 0 || btnPin > 39) {
     webServer.send(400, "text/plain", "Button GPIO must be 0-39");
     return;
@@ -385,12 +545,25 @@ void handleConfigSave() {
     webServer.send(400, "text/plain", "Dim brightness must be less than full brightness");
     return;
   }
+  if (cfQueueSec < 10 || cfQueueSec > 3600) {
+    webServer.send(400, "text/plain", "CF Queue interval must be 10-3600 s");
+    return;
+  }
+
+  if (webServer.hasArg("kxPrinters") || webServer.hasArg("kxMessage") || webServer.hasArg("kxRemindHr")) {
+    String kxr = webServer.arg("kxRemindHr"); kxr.trim();
+    int remindHr = kxr.length() ? kxr.toInt() : -1;
+    if (remindHr < -1 || remindHr > 23) remindHr = -1;
+    saveExtras(webServer.arg("kxPrinters"), webServer.arg("kxMessage"), remindHr);
+  }
 
   saveConfig(wifiSsid.c_str(), wifiPass.c_str(),
              token.c_str(), chatId.c_str(),
              msgOn.c_str(), msgOff.c_str(),
              (uint8_t)btnPin, (uint32_t)(dimSec * 1000),
-             (uint8_t)blFull, (uint8_t)blDim);
+             (uint8_t)blFull, (uint8_t)blDim,
+             cfQueueUrl.c_str(), cfApiToken.c_str(),
+             (uint32_t)cfQueueSec, cfSvcName.c_str());
 
   webServer.send(200, "text/html",
     "<html><head><meta charset='utf-8'>"
@@ -404,9 +577,115 @@ void handleConfigSave() {
   ESP.restart();
 }
 
+// ─────────────────────────────────────────────
+// Firmware update over Wi-Fi: http://<box>/update
+// Upload firmware.bin (.pio/build/cyd/firmware.bin) from a laptop on the Kunz network. ArduinoOTA does not
+// work here: the box is on the IoT VLAN, which may not open connections back to other VLANs, and ArduinoOTA
+// needs that. Settings (NVS) are kept. Only an app image is accepted (bootloader/partition files are refused),
+// and a failed or cut-off upload leaves the running firmware in place.
+// ─────────────────────────────────────────────
+
+static const char UPDATE_HTML[] PROGMEM = R"rawhtml(<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Presence box &middot; update</title>
+<style>body{font-family:system-ui,sans-serif;background:#0a0b0d;color:#e8e8ea;max-width:520px;margin:30px auto;padding:0 16px}
+h2{margin:0 0 8px}p{color:#9a9aa2;line-height:1.45}code{color:#e8e8ea}input,button{font-size:16px;margin:10px 0}
+button{background:#ff4dd6;color:#0a0b0d;border:0;padding:10px 18px;font-weight:700;cursor:pointer}
+progress{width:100%;height:18px}a{color:#ff4dd6}#s{color:#e8e8ea}</style></head><body>
+<h2>Firmware update</h2>
+<p>Running <b>%KUNZFW%</b>. Pick a <code>firmware.bin</code> built for this box (PlatformIO: <code>.pio/build/cyd/firmware.bin</code>). Settings are kept. The box restarts when it is done (about 30 s).</p>
+<form id="f" method="POST" action="/update" enctype="multipart/form-data">
+<input type="file" name="firmware" accept=".bin" required><br><button>Upload</button></form>
+<progress id="p" value="0" max="100" hidden></progress><p id="s"></p>
+<p><a href="/">&larr; settings</a></p>
+<script>
+document.getElementById('f').onsubmit=function(e){e.preventDefault();
+ var x=new XMLHttpRequest(),p=document.getElementById('p'),s=document.getElementById('s');
+ p.hidden=false;s.textContent='Uploading...';
+ x.upload.onprogress=function(e){if(e.lengthComputable)p.value=e.loaded*100/e.total;};
+ x.onload=function(){s.textContent=x.responseText;if(x.status==200)setTimeout(function(){location.href='/update';},30000);};
+ x.onerror=function(){s.textContent='Upload failed: the connection dropped. The box keeps its current firmware.';};
+ x.open('POST','/update');x.send(new FormData(this));};
+</script></body></html>)rawhtml";
+
+bool   otaWebOk    = false;
+size_t otaWebBytes = 0;
+String otaWebErr   = "";
+
+void handleUpdatePage() {
+  String page = FPSTR(UPDATE_HTML);
+  page.replace("%KUNZFW%", String(KUNZ_FW) + " (built " __DATE__ " " __TIME__ ")");
+  webServer.send(200, "text/html", page);
+}
+
+void otaWebFail(const String& why) {
+  if (Update.isRunning()) Update.abort();
+  if (otaWebOk) Serial.printf("[OTA] web update refused: %s\n", why.c_str());
+  otaWebOk = false;
+  if (!otaWebErr.length()) otaWebErr = why;
+}
+
+void handleUpdateUpload() {
+  HTTPUpload& up = webServer.upload();
+  if (up.status == UPLOAD_FILE_START) {
+    Serial.printf("[OTA] web upload: %s\n", up.filename.c_str());
+    otaInProgress = true;
+    otaWebBytes = 0;
+    otaWebErr = "";
+    otaWebOk = Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH);
+    if (!otaWebOk) otaWebErr = String("cannot start: ") + Update.errorString();
+    ledcWrite(BL_PWM_CHANNEL, cfgBlFull);
+    dimmed = false;
+    drawSplash("Updating firmware...");
+  } else if (up.status == UPLOAD_FILE_WRITE) {
+    // an app image has the app descriptor magic 0xABCD5432 at offset 32 (bootloader.bin does not)
+    if (otaWebOk && otaWebBytes == 0 &&
+        (up.currentSize < 36 || up.buf[0] != 0xE9 || up.buf[32] != 0x32 || up.buf[33] != 0x54 ||
+         up.buf[34] != 0xCD || up.buf[35] != 0xAB))
+      otaWebFail("not an app firmware.bin for this box");
+    if (otaWebOk && Update.write(up.buf, up.currentSize) != up.currentSize)
+      otaWebFail(String("write failed: ") + Update.errorString());
+    size_t before = otaWebBytes;
+    otaWebBytes += up.currentSize;
+    if (otaWebOk && otaWebBytes / 65536 != before / 65536) {
+      char b[24]; snprintf(b, sizeof(b), "%u KB", (unsigned)(otaWebBytes / 1024));
+      tft.setTextSize(1);
+      tft.setTextDatum(MC_DATUM);
+      tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+      tft.fillRect(0, 140, SCREEN_W, 20, TFT_BLACK);
+      tft.drawString(b, SCREEN_W / 2, 150, 2);
+      tft.setTextDatum(TL_DATUM);
+    }
+  } else if (up.status == UPLOAD_FILE_END) {
+    if (otaWebOk && otaWebBytes < 300000) otaWebFail("file too small for this box's firmware");
+    if (otaWebOk && !Update.end(true)) otaWebFail(String("check failed: ") + Update.errorString());
+    Serial.printf("[OTA] web upload %u bytes: %s\n", (unsigned)otaWebBytes, otaWebOk ? "OK" : otaWebErr.c_str());
+  } else if (up.status == UPLOAD_FILE_ABORTED) {
+    otaWebFail("upload cut off");
+  }
+}
+
+void handleUpdateDone() {
+  webServer.sendHeader("Connection", "close");
+  if (otaWebOk && otaWebBytes > 0) {
+    webServer.send(200, "text/plain", "Update OK (" + String((unsigned)(otaWebBytes / 1024)) +
+                   " KB). The box restarts now; this page reloads in 30 s.");
+    drawSplash("Update OK, restarting...");
+    delay(1000);
+    ESP.restart();
+  }
+  String why = otaWebErr.length() ? otaWebErr : String("no file received");
+  webServer.send(400, "text/plain", "Update FAILED: " + why + ". The box keeps its current firmware.");
+  otaWebOk = false;
+  otaInProgress = false;
+  exitToMain();
+}
+
 void setupWebServer() {
   webServer.on("/",     HTTP_GET,  handleConfigRoot);
   webServer.on("/save", HTTP_POST, handleConfigSave);
+  webServer.on("/update", HTTP_GET,  handleUpdatePage);
+  webServer.on("/update", HTTP_POST, handleUpdateDone, handleUpdateUpload);
   webServer.begin();
   Serial.printf("[WEB] Config server at http://%s/\n",
                 WiFi.localIP().toString().c_str());
@@ -522,6 +801,9 @@ void drawFrame(bool state) {
   tft.setCursor(10, Y_ELAPSED_TOP);
   tft.print("Since last toggle:");
 
+  if (state) drawUntilLabel();
+  drawPrinterPanel();
+
   // IP address at bottom — links to web config page
   if (deviceIP.length() > 0) {
     String ipLabel = "Config: http://" + deviceIP + "/";
@@ -605,6 +887,7 @@ void drawSplash(const char* msg) {
   int tw = tft.textWidth(msg);
   tft.setCursor((SCREEN_W - tw) / 2, 108);
   tft.print(msg);
+  tft.setTextSize(1);
 }
 
 void showNotification(const char* msg, uint16_t col) {
@@ -641,38 +924,774 @@ String fetchLastBotMessage() {
 
 bool sendTelegram(const String& text) {
   Serial.printf("[TG] Sending: %s\n", text.c_str());
-  if (bot->sendMessage(cfgChatId, text, "")) {
+
+  // Iterate over comma-separated chat IDs
+  String ids = String(cfgChatIds);
+  bool anyOk = false;
+  int start = 0;
+  while (true) {
+    int comma = ids.indexOf(',', start);
+    String id = ids.substring(start, comma == -1 ? ids.length() : comma);
+    id.trim();
+    if (id.length() > 0) {
+      if (bot->sendMessage(id.c_str(), text, "")) {
+        Serial.printf("[TG] OK → %s\n", id.c_str());
+        anyOk = true;
+      } else {
+        Serial.printf("[TG] FAILED → %s (WiFi=%d)\n", id.c_str(), (int)WiFi.status());
+      }
+    }
+    if (comma == -1) break;
+    start = comma + 1;
+  }
+
+  if (anyOk) {
     lastSentText = text;
     prefs.begin("tgstate", /*readOnly=*/false);
     prefs.putString("lastMsg", text);
     prefs.putUInt("toggleTime", (uint32_t)time(nullptr));
     prefs.end();
-    Serial.println("[TG] OK (state persisted to NVS)");
-
-    // int msgId = bot->last_sent_message_id;
-    // if (msgId > 0) {
-    //   String pinUrl = String("https://api.telegram.org/bot") + cfgBotToken +
-    //                   "/pinChatMessage?chat_id=" + cfgChatId +
-    //                   "&message_id=" + msgId +
-    //                   "&disable_notification=true";
-    //   HTTPClient https;
-    //   secureClient.setInsecure();
-    //   https.begin(secureClient, pinUrl);
-    //   int code = https.GET();
-    //   Serial.printf("[TG] Pin message_id=%d: HTTP %d\n", msgId, code);
-    //   https.end();
-    // } else {
-    //   Serial.println("[TG] Pin skipped: message_id not available");
-    // }
-
+    Serial.println("[TG] State persisted to NVS");
     return true;
   }
-  Serial.printf("[TG] FAILED (WiFi status=%d, last_err=%d)\n",
-                (int)WiFi.status(), (int)secureClient.lastError(nullptr, 0));
   return false;
 }
 
 String stateToMsg(bool s) { return s ? String(cfgMsgOn) : String(cfgMsgOff); }
+
+// ─────────────────────────────────────────────
+// Cloudflare Queue — HTTP publish
+// POST {"messages":[{"body":{"service":"presence-sensor","isOpen":true,"note":"open since 18:05"},"content_type":"json"}]}
+// to the queue's .../messages/batch endpoint with Bearer auth.
+// kunz.im (vikt-v/kunz-site, queue "kunz-ingest") reads exactly this shape: src/queue/types.ts PresenceSensorMessage
+// and writes isOpen + note into its status table, which the site's top bar shows.
+// ─────────────────────────────────────────────
+
+bool sendToCloudflareQueue(bool state) {
+  if (strlen(cfgCfQueueUrl) == 0) return false;
+
+  StaticJsonDocument<384> doc;
+  JsonArray messages = doc.createNestedArray("messages");
+  JsonObject msg     = messages.createNestedObject();
+  JsonObject body    = msg.createNestedObject("body");
+  body["service"] = cfgCfSvcName;            // "presence-sensor" for kunz.im
+  body["isOpen"]  = state;                   // kunz.im expects a boolean, not "open"/"closed"
+  if (state) {
+    // shown in kunz.im's top bar while open: "open until 22:00", "open late" or "open since 18:05"
+    body["note"] = currentNote();
+  }
+  msg["content_type"] = "json";              // Cloudflare accepts "json" or "text"
+
+  String payload;
+  serializeJson(doc, payload);
+
+  WiFiClientSecure cfClient;
+  cfClient.setInsecure();
+  HTTPClient https;
+  https.begin(cfClient, cfgCfQueueUrl);
+  https.addHeader("Content-Type",  "application/json");
+  https.addHeader("Authorization", String("Bearer ") + cfgCfApiToken);
+  int code = https.POST(payload);
+  https.end();
+
+  Serial.printf("[CF] Queue POST status=%s ts=%u → HTTP %d\n",
+                state ? "open" : "closed", (uint32_t)time(nullptr), code);
+  return code >= 200 && code < 300;
+}
+
+// ─────────────────────────────────────────────
+// Kunz extras
+//   4. printer status on the idle screen (Moonraker, one printer polled every 10 s)
+//   3. "open until …" picker after opening (touch), sent to kunz.im as the note
+//   1. last-one-out message after closing, with live warnings for printers still running or hot
+//   2. still-open reminder at a set hour (screen + LED blink, Telegram to the first chat)
+// Settings live in NVS namespace "kunzx" (printers, closeMsg, remindHr), edited on the config page.
+// ─────────────────────────────────────────────
+
+static void copyStr(char* dst, size_t n, String v) { v.replace("\r", ""); v.toCharArray(dst, n); }
+
+void parsePrinters() {
+  printerCount = 0;
+  String t = String(cfgPrinters);
+  int pos = 0;
+  while (pos <= (int)t.length() && printerCount < MAX_PRINTERS) {
+    int nl = t.indexOf('\n', pos);
+    String line = t.substring(pos, nl == -1 ? t.length() : nl);
+    line.trim();
+    int eq = line.indexOf('=');
+    if (eq > 0) {
+      String nm = line.substring(0, eq);  nm.trim();
+      String host = line.substring(eq + 1); host.trim();
+      if (nm.length() && host.length()) {
+        PrinterInfo& p = printers[printerCount++];
+        memset(&p, 0, sizeof(p));
+        copyStr(p.name, sizeof(p.name), nm);
+        copyStr(p.host, sizeof(p.host), host);
+        strcpy(p.state, "...");
+        p.leftMin = -1;
+      }
+    }
+    if (nl == -1) break;
+    pos = nl + 1;
+  }
+}
+
+void loadExtras() {
+  prefs.begin("kunzx", /*readOnly=*/true);
+  String pr = prefs.getString("printers",  KX_DEFAULT_PRINTERS);
+  String cl = prefs.getString("closeMsg", KX_DEFAULT_CLOSEMSG);
+  cfgRemindHour = prefs.getInt("remindHr", KX_DEFAULT_REMIND_HR);
+  prefs.end();
+  copyStr(cfgPrinters,  sizeof(cfgPrinters),  pr);
+  copyStr(cfgCloseMsg,  sizeof(cfgCloseMsg),  cl);
+  parsePrinters();
+  Serial.printf("[KX] %d printers, remind hour %d\n", printerCount, cfgRemindHour);
+}
+
+void saveExtras(const String& printersTxt, const String& closeMsgTxt, int remindHr) {
+  String pr = printersTxt;  pr.replace("\r", ""); pr.trim();
+  String cl = closeMsgTxt;  cl.replace("\r", ""); cl.trim();
+  if (pr.length() >= sizeof(cfgPrinters))  pr = pr.substring(0, sizeof(cfgPrinters) - 1);
+  if (cl.length() >= sizeof(cfgCloseMsg)) cl = cl.substring(0, sizeof(cfgCloseMsg) - 1);
+  prefs.begin("kunzx", /*readOnly=*/false);
+  prefs.putString("printers",  pr);
+  prefs.putString("closeMsg",  cl);
+  prefs.putInt("remindHr",     remindHr);
+  prefs.end();
+  Serial.printf("[KX] saved printers/closing message, remind hour %d\n", remindHr);
+}
+
+// ── printers (Moonraker) ──────────────────────
+void pollPrinter(int i) {
+  PrinterInfo& p = printers[i];
+  p.polled = true;
+  WiFiClient client;
+  HTTPClient http;
+  http.setConnectTimeout(1200);
+  http.setTimeout(1500);
+  String url = String("http://") + p.host +
+    "/printer/objects/query?print_stats=state,print_duration&virtual_sdcard=progress"
+    "&extruder=temperature,target&heater_bed=temperature,target";
+  if (!http.begin(client, url)) { strcpy(p.state, "offline"); return; }
+  int code = http.GET();
+  if (code == 200) {
+    String body = http.getString();
+    StaticJsonDocument<1024> doc;
+    if (!deserializeJson(doc, body)) {
+      JsonObject st = doc["result"]["status"];
+      const char* s = st["print_stats"]["state"] | "unknown";
+      strncpy(p.state, s, sizeof(p.state) - 1); p.state[sizeof(p.state) - 1] = '\0';
+      float dur  = st["print_stats"]["print_duration"] | 0.0f;
+      p.progress = st["virtual_sdcard"]["progress"]    | 0.0f;
+      p.nozzle   = st["extruder"]["temperature"]       | 0.0f;
+      p.nozzleT  = st["extruder"]["target"]            | 0.0f;
+      p.bed      = st["heater_bed"]["temperature"]     | 0.0f;
+      p.bedT     = st["heater_bed"]["target"]          | 0.0f;
+      p.leftMin  = (p.progress > 0.01f && dur > 60.0f)
+                   ? (long)(dur * (1.0f - p.progress) / p.progress / 60.0f) : -1;
+    } else {
+      strcpy(p.state, "unknown");
+    }
+  } else if (code == 503) {
+    strcpy(p.state, "klipper");     // Moonraker answers, Klipper not ready
+  } else {
+    strcpy(p.state, "offline");
+  }
+  http.end();
+}
+
+void pollAllPrinters() { for (int i = 0; i < printerCount; i++) pollPrinter(i); }
+
+bool printerBusy(const PrinterInfo& p) { return !strcmp(p.state, "printing") || !strcmp(p.state, "paused"); }
+bool printerHot(const PrinterInfo& p)  { return p.nozzle > 50 || p.bed > 45 || p.nozzleT > 0 || p.bedT > 0; }
+
+void fmtLeft(long m, char* buf, size_t n) {
+  if (m < 0) buf[0] = '\0';
+  else if (m >= 60) snprintf(buf, n, "%ldh%02ld", m / 60, m % 60);
+  else snprintf(buf, n, "%ldm", m);
+}
+
+void printerStatus(const PrinterInfo& p, char* buf, size_t n, uint16_t& col) {
+  char left[12]; fmtLeft(p.leftMin, left, sizeof(left));
+  int pct = (int)(p.progress * 100.0f + 0.5f);
+  if (!strcmp(p.state, "printing")) {
+    if (left[0]) snprintf(buf, n, "%d%%  %s left", pct, left); else snprintf(buf, n, "printing %d%%", pct);
+    col = TFT_CYAN;
+  } else if (!strcmp(p.state, "paused"))   { snprintf(buf, n, "paused %d%%", pct); col = TFT_YELLOW; }
+  else if (!strcmp(p.state, "complete"))   { snprintf(buf, n, printerHot(p) ? "done, cooling" : "done - free"); col = TFT_GREEN; }
+  else if (!strcmp(p.state, "standby") || !strcmp(p.state, "cancelled") || !strcmp(p.state, "ready")) {
+    if (printerHot(p)) { snprintf(buf, n, "free, heated"); col = COL_WARN; } else { snprintf(buf, n, "free"); col = TFT_GREEN; }
+  }
+  else if (!strcmp(p.state, "error"))      { snprintf(buf, n, "error"); col = TFT_RED; }
+  else if (!strcmp(p.state, "klipper"))    { snprintf(buf, n, "not ready"); col = TFT_RED; }
+  else if (!strcmp(p.state, "offline"))    { snprintf(buf, n, "offline"); col = 0xBDF7; }   // light grey: readable on this panel
+  else                                     { snprintf(buf, n, "%s", p.state); col = 0xBDF7; }
+}
+
+void drawPrinterRow(int i) {
+  tft.setTextSize(1);
+  if (uiMode != UI_MAIN || i >= printerCount) return;
+  int y = Y_PRN_TOP + i * PRN_ROW_H;
+  tft.fillRect(8, y, SCREEN_W - 16, PRN_ROW_H - 4, COL_BG);
+  char st[32]; uint16_t col = TFT_DARKGREY;
+  printerStatus(printers[i], st, sizeof(st), col);
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(TFT_LIGHTGREY, COL_BG);
+  tft.drawString(printers[i].name, 12, y + 3, 2);
+  tft.setTextDatum(TR_DATUM);
+  tft.setTextColor(col, COL_BG);
+  tft.drawString(st, SCREEN_W - 12, y + 3, 2);
+  tft.setTextDatum(TL_DATUM);
+}
+
+void drawPrinterPanel() {
+  tft.setTextSize(1);
+  if (uiMode != UI_MAIN) return;
+  for (int i = 0; i < printerCount; i++) drawPrinterRow(i);
+}
+
+// ── "open until" ──────────────────────────────
+bool clockOk() { return ntpSynced && isTimeValid(); }
+
+time_t todayMidnight() {
+  time_t now = time(nullptr);
+  struct tm* t = localtime(&now);
+  return now - (t->tm_hour * 3600 + t->tm_min * 60 + t->tm_sec);
+}
+
+bool untilPassed() {
+  if (untilKind == UK_NONE || untilKind == UK_LATE || untilEpoch == 0 || !clockOk()) return false;
+  return time(nullptr) >= untilEpoch;
+}
+
+const char* periodWord(UntilKind k) {
+  switch (k) {
+    case UK_MORNING:   return "morning";
+    case UK_AFTERNOON: return "afternoon";
+    case UK_EVENING:   return "evening";
+    default:           return "late";
+  }
+}
+
+String currentNote() {
+  if (awayActive) {
+    char b[32];
+    if (awayAt[0]) snprintf(b, sizeof(b), "back at %s", awayAt);
+    else snprintf(b, sizeof(b), "back in %d min", awayMins);
+    return b;
+  }
+  if (!untilPassed()) {
+    char b[32];
+    switch (untilKind) {
+      case UK_TIME:      snprintf(b, sizeof(b), "open until %02d:%02d", untilMin / 60, untilMin % 60); return b;
+      case UK_MORNING:   case UK_AFTERNOON: case UK_EVENING:
+                         snprintf(b, sizeof(b), "open this %s", periodWord(untilKind)); return b;
+      case UK_LATE:      return "open late";
+      default: break;
+    }
+  }
+  char note[32] = "open now";
+  if (clockOk() && toggledAt != 0) {
+    time_t since = time(nullptr) - (time_t)((millis() - toggledAt) / 1000UL);
+    struct tm* t = localtime(&since);
+    if (t) strftime(note, sizeof(note), "open since %H:%M", t);
+  }
+  return note;
+}
+
+void drawUntilLabel() {
+  tft.setTextSize(1);
+  char b[24];
+  uint16_t col = TFT_WHITE;
+  if (awayActive) {
+    if (awayAt[0]) snprintf(b, sizeof(b), "back %s", awayAt); else snprintf(b, sizeof(b), "back in %dm", awayMins);
+    col = TFT_YELLOW;
+  } else if (untilKind == UK_TIME)  snprintf(b, sizeof(b), "until %02d:%02d", untilMin / 60, untilMin % 60);
+  else if (untilKind == UK_LATE)    snprintf(b, sizeof(b), "open late");
+  else if (untilKind != UK_NONE)    snprintf(b, sizeof(b), "this %s", periodWord(untilKind));
+  else return;
+  tft.setTextDatum(TR_DATUM);
+  tft.setTextColor(col, COL_ON_BADGE);
+  tft.drawString(b, SCREEN_W - 22, Y_BADGE_TOP + Y_BADGE_H - 20, 2);
+  tft.setTextDatum(TL_DATUM);
+}
+
+// Times every 2 h starting about 2 h from now (06:00 → 08:00 10:00 12:00; 12:10 → 14:00 16:00 18:00),
+// plus the part of the day: morning (to 12:00), afternoon (to 18:00), evening (to 23:00), else late.
+void computePickerOptions() {
+  pickCount = 0;
+  pickPeriod = UK_LATE;
+  if (!clockOk()) return;
+  time_t now = time(nullptr);
+  struct tm* t = localtime(&now);
+  int nowMin = t->tm_hour * 60 + t->tm_min;
+  int first = ((nowMin + 120 + 30) / 60) * 60;         // now + 2 h, to the nearest hour
+  time_t mid = todayMidnight();
+  for (int i = 0; i < 3; i++) {
+    int m = first + i * 120;
+    pickMin[i]   = m % 1440;
+    pickEpoch[i] = mid + (time_t)m * 60;
+    pickCount++;
+  }
+  int h = t->tm_hour;
+  pickPeriod = (h >= 5 && h < 11) ? UK_MORNING : (h >= 11 && h < 16) ? UK_AFTERNOON
+             : (h >= 16 && h < 21) ? UK_EVENING : UK_LATE;
+  customMin = ((nowMin + 120 + 7) / 15) * 15;         // custom starts at now + 2 h, 15-min steps
+}
+
+time_t periodEnd(UntilKind k) {
+  time_t mid = todayMidnight();
+  switch (k) {
+    case UK_MORNING:   return mid + 12 * 3600;
+    case UK_AFTERNOON: return mid + 18 * 3600;
+    case UK_EVENING:   return mid + 23 * 3600;
+    default:           return 0;                        // late: until the switch goes CLOSED
+  }
+}
+
+String untilTelegram() {
+  char b[48];
+  switch (untilKind) {
+    case UK_TIME:      snprintf(b, sizeof(b), "Open until %02d:%02d \xE2\x8F\xB0", untilMin / 60, untilMin % 60); return b;  // ⏰
+    case UK_MORNING:   return "Open this morning \xE2\x98\x80\xEF\xB8\x8F";            // ☀️
+    case UK_AFTERNOON: return "Open this afternoon \xF0\x9F\x8C\xA4\xEF\xB8\x8F";      // 🌤️
+    case UK_EVENING:   return "Open this evening \xF0\x9F\x8C\x86";                    // 🌆
+    case UK_LATE:      return "Open late tonight \xF0\x9F\x8C\x99";                    // 🌙
+    default:           return "";
+  }
+}
+
+// Picker under the OPEN badge:
+//   "Open until?"  [14:00] [16:00] [18:00] [afternoon] [custom]     (5 buttons)
+//   "Back in..."   [15 min] [30 min] [1 hour] [< back]               (4 buttons; "I'm back" during a break)
+#define PK1_W    60
+#define PK1_GAP  62
+#define PK1_X     6
+#define PK_W     70
+#define PK_GAP   76
+#define PK_Y1   142
+#define PK_Y2   202
+#define PK_H     34
+static const int AWAY_MINS[3] = {15, 30, 60};
+
+void drawButton(int x, int y, int w, int h, const char* lbl, int font, uint16_t border) {
+  tft.fillRoundRect(x, y, w, h, 6, 0x18E3);
+  tft.drawRoundRect(x, y, w, h, 6, border);
+  if (tft.textWidth(lbl, font) > w - 6) font = (font == 4) ? 2 : 1;   // too wide: smaller font
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(TFT_WHITE, 0x18E3);
+  tft.drawString(lbl, x + w / 2, y + h / 2 + 1, font);
+  tft.setTextDatum(TL_DATUM);
+}
+
+void drawPicker() {
+  tft.setTextSize(1);
+  tft.fillRect(0, Y_ELAPSED_TOP + 12, SCREEN_W, SCREEN_H - (Y_ELAPSED_TOP + 12), COL_BG);
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(TFT_WHITE, COL_BG);
+  tft.drawString("Open until?", 12, PK_Y1 - 18, 2);
+  for (int i = 0; i < pickCount; i++) {
+    char lbl[8]; snprintf(lbl, sizeof(lbl), "%02d:%02d", pickMin[i] / 60, pickMin[i] % 60);
+    drawButton(PK1_X + i * PK1_GAP, PK_Y1, PK1_W, PK_H, lbl, 2, TFT_CYAN);
+  }
+  drawButton(PK1_X + 3 * PK1_GAP, PK_Y1, PK1_W, PK_H, periodWord(pickPeriod), 2, TFT_CYAN);
+  if (clockOk()) drawButton(PK1_X + 4 * PK1_GAP, PK_Y1, PK1_W, PK_H, "custom", 2, TFT_LIGHTGREY);
+  tft.setTextColor(TFT_WHITE, COL_BG);
+  tft.drawString("Back in...", 12, PK_Y2 - 18, 2);
+  drawButton(10 + 0 * PK_GAP, PK_Y2, PK_W, PK_H, "15 min", 2, TFT_YELLOW);
+  drawButton(10 + 1 * PK_GAP, PK_Y2, PK_W, PK_H, "30 min", 2, TFT_YELLOW);
+  drawButton(10 + 2 * PK_GAP, PK_Y2, PK_W, PK_H, "1 hour", 2, TFT_YELLOW);
+  drawButton(10 + 3 * PK_GAP, PK_Y2, PK_W, PK_H, awayActive ? "I'm back" : "< back", 2,
+             awayActive ? TFT_GREEN : TFT_LIGHTGREY);
+}
+
+// Custom time: [cancel] [ 21:30 ] [OK]  /  [-1h] [-15m] [+15m] [+1h]
+#define CU_Y1 142
+#define CU_Y2 196
+#define CU_H   38
+
+void drawCustomTime() {
+  tft.setTextSize(1);
+  tft.fillRoundRect(96, CU_Y1, 128, CU_H, 6, COL_TOPBAR);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(TFT_WHITE, COL_TOPBAR);
+  char b[8]; snprintf(b, sizeof(b), "%02d:%02d", (customMin / 60) % 24, customMin % 60);
+  tft.drawString(b, 160, CU_Y1 + CU_H / 2 + 1, 4);
+  tft.setTextDatum(TL_DATUM);
+}
+
+void drawCustom() {
+  tft.setTextSize(1);
+  tft.fillRect(0, Y_ELAPSED_TOP + 12, SCREEN_W, SCREEN_H - (Y_ELAPSED_TOP + 12), COL_BG);
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(TFT_WHITE, COL_BG);
+  tft.drawString("Open until (set the time)", 12, CU_Y1 - 18, 2);
+  drawButton(10,  CU_Y1, 78, CU_H, "cancel", 2, TFT_LIGHTGREY);
+  drawButton(232, CU_Y1, 78, CU_H, "OK", 4, TFT_GREEN);
+  drawCustomTime();
+  const char* adj[4] = {"-1h", "-15m", "+15m", "+1h"};
+  for (int i = 0; i < 4; i++) drawButton(10 + i * PK_GAP, CU_Y2, PK_W, CU_H, adj[i], 4, TFT_CYAN);
+}
+
+void exitToMain() {
+  uiMode = UI_MAIN;
+  setLED(toggleState);
+  ledcWrite(BL_PWM_CHANNEL, cfgBlFull);
+  dimmed = false;
+  lastActivityAt = millis();
+  drawFrame(toggleState);
+  invalidateLiveCache();
+  updateLiveZones();
+}
+
+void enterPicker() {
+  computePickerOptions();
+  uiMode = UI_PICKER;
+  uiModeAt = millis();
+  drawPicker();
+}
+
+// Telegram + kunz.im after a choice; shows "Sending…" / "Sent!" on the main screen
+void announce(const String& tg) {
+  exitToMain();
+  if (tg.length()) {
+    showNotification("Sending to Telegram...", TFT_NAVY);
+    bool ok = sendTelegramAllChats(tg);
+    showNotification(ok ? "Sent!" : "Send failed!", ok ? 0x0340 : TFT_MAROON);
+    delay(900);
+    drawFrame(toggleState); invalidateLiveCache(); updateLiveZones();
+  }
+  if (strlen(cfgCfQueueUrl) > 0) sendToCloudflareQueue(true);
+}
+
+void chooseUntil(UntilKind k, int minOfDay, time_t epoch) {
+  untilKind  = k;
+  untilMin   = minOfDay;
+  untilEpoch = epoch;
+  awayActive = false;                          // choosing a closing time means someone is here
+  Serial.printf("[KX] %s\n", currentNote().c_str());
+  announce(untilTelegram());
+}
+
+void pickerTouch(int x, int y) {
+  bool row1 = y >= PK_Y1 - 6 && y <= PK_Y1 + PK_H + 6;
+  bool row2 = y >= PK_Y2 - 6 && y <= PK_Y2 + PK_H + 6;
+
+  if (row1) {
+    int idx = (x - PK1_X) / PK1_GAP;
+    if (idx < 0 || idx > 4) return;
+    if (idx < 3) { if (idx >= pickCount) return; chooseUntil(UK_TIME, pickMin[idx], pickEpoch[idx]); }
+    else if (idx == 3) chooseUntil(pickPeriod, 0, periodEnd(pickPeriod));
+    else if (clockOk()) { uiMode = UI_CUSTOM; uiModeAt = millis(); drawCustom(); }
+  } else if (row2) {
+    int idx = (x - 10) / PK_GAP;
+    if (idx < 0 || idx > 3) return;
+    if (idx == 3) {                             // "< back" closes the picker; "I'm back" ends the break
+      if (!awayActive) { exitToMain(); return; }
+      awayActive = false;
+      Serial.println("[KX] back from break");
+      announce("Back \xF0\x9F\x91\x8B");                                                   // 👋
+      return;
+    }
+    awayMins = AWAY_MINS[idx];
+    awayUntilMs = millis() + (unsigned long)awayMins * 60000UL;
+    awayActive = true;
+    awayAt[0] = '\0';
+    if (clockOk()) {
+      time_t back = time(nullptr) + awayMins * 60;
+      struct tm* t = localtime(&back);
+      if (t) strftime(awayAt, sizeof(awayAt), "%H:%M", t);
+    }
+    Serial.printf("[KX] %s\n", currentNote().c_str());
+    char b[64];
+    if (awayAt[0]) snprintf(b, sizeof(b), "Stepped out, back at %s \xE2\x8F\xB3", awayAt);           // ⏳
+    else snprintf(b, sizeof(b), "Stepped out, back in %d min \xE2\x8F\xB3", awayMins);
+    announce(b);
+  }
+}
+
+void customTouch(int x, int y) {
+  uiModeAt = millis();
+  if (y >= CU_Y1 - 6 && y <= CU_Y1 + CU_H + 6) {
+    if (x < 92) { uiMode = UI_PICKER; drawPicker(); return; }            // cancel → back to the picker
+    if (x > 228) {                                                         // OK
+      chooseUntil(UK_TIME, customMin % 1440, todayMidnight() + (time_t)customMin * 60);
+      return;
+    }
+  } else if (y >= CU_Y2 - 6 && y <= CU_Y2 + CU_H + 6) {
+    static const int delta[4] = {-60, -15, 15, 60};
+    int idx = (x - 10) / PK_GAP;
+    if (idx < 0 || idx > 3) return;
+    time_t now = time(nullptr);
+    struct tm* t = localtime(&now);
+    int nowMin = t->tm_hour * 60 + t->tm_min;
+    customMin += delta[idx];
+    if (customMin < nowMin + 15) customMin = ((nowMin + 15 + 14) / 15) * 15;   // at least 15 min ahead
+    if (customMin > nowMin + 24 * 60) customMin = nowMin + 24 * 60;           // at most a day ahead
+    drawCustomTime();
+  }
+}
+
+// ── last-one-out message ──────────────────────
+// After switching to CLOSED: live printer warnings, then the closing message (plain text, wrapped).
+bool closingWarn = false;
+
+// Shorten s with "..." until it fits maxW pixels in the given font.
+String fitWidth(String s, int font, int maxW) {
+  if (tft.textWidth(s, font) <= maxW) return s;
+  while (s.length() > 1 && tft.textWidth(s + "...", font) > maxW) s.remove(s.length() - 1);
+  s.trim();
+  return s + "...";
+}
+
+// Word-wrap text into lines of at most maxW pixels; a newline starts a new line.
+// Returns the number of lines, or maxLines + 1 when it needs more than maxLines.
+int wrapText(const String& text, int font, int maxW, String* out, int maxLines) {
+  int n = 0, pos = 0;
+  while (pos <= (int)text.length()) {
+    int nl = text.indexOf('\n', pos);
+    String para = text.substring(pos, nl == -1 ? text.length() : nl);
+    para.trim();
+    String line = "";
+    int w = 0;
+    while (w < (int)para.length()) {
+      int sp = para.indexOf(' ', w);
+      String word = para.substring(w, sp == -1 ? para.length() : sp);
+      w = (sp == -1) ? para.length() : sp + 1;
+      if (!word.length()) continue;
+      String test = line.length() ? line + " " + word : word;
+      if (line.length() && tft.textWidth(test, font) > maxW) {
+        if (n >= maxLines) return maxLines + 1;
+        out[n++] = line;
+        line = word;
+      } else {
+        line = test;
+      }
+    }
+    if (n >= maxLines) return maxLines + 1;
+    out[n++] = line;
+    if (nl == -1) break;
+    pos = nl + 1;
+  }
+  return n;
+}
+
+void drawClosing() {
+  tft.setTextSize(1);                       // the splash and the clock leave size 2 behind
+  tft.fillScreen(COL_BG);
+  // printer warnings first
+  String warn[MAX_PRINTERS]; bool busy[MAX_PRINTERS]; int nw = 0;
+  for (int i = 0; i < printerCount; i++) {
+    const PrinterInfo& p = printers[i];
+    char b[64], left[12];
+    fmtLeft(p.leftMin, left, sizeof(left));
+    if (printerBusy(p)) {
+      if (left[0]) snprintf(b, sizeof(b), "! %s printing %d%%, %s left", p.name, (int)(p.progress * 100 + 0.5f), left);
+      else snprintf(b, sizeof(b), "! %s still printing", p.name);
+      busy[nw] = true; warn[nw++] = b;
+    } else if (printerHot(p)) {
+      snprintf(b, sizeof(b), "! %s still hot: %dC / bed %dC", p.name, (int)p.nozzle, (int)p.bed);
+      busy[nw] = false; warn[nw++] = b;
+    }
+  }
+  closingWarn = nw > 0;
+  uint16_t barCol = closingWarn ? TFT_MAROON : COL_TOPBAR;
+  tft.fillRect(0, 0, SCREEN_W, 34, barCol);
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(TFT_WHITE, barCol);
+  tft.drawString("Last one out?", 10, 5, 4);
+
+  const int maxW = SCREEN_W - 24;
+  int y = 42;
+  if (nw == 0) {
+    tft.setTextColor(TFT_GREEN, COL_BG);
+    tft.drawString(printerCount ? "Printers: idle and cool" : "Check the printers are off", 12, y, 2);
+    y += 20;
+  } else {
+    for (int i = 0; i < nw; i++) {
+      tft.setTextColor(busy[i] ? TFT_RED : COL_WARN, COL_BG);
+      tft.drawString(fitWidth(warn[i], 2, maxW), 12, y, 2);
+      y += 19;
+    }
+  }
+  y += 10;
+
+  // the message: big font when it fits, else the small one
+  const int bottom = SCREEN_H - 40;
+  String lines[10];
+  int font = 4, lh = 28;
+  int n = wrapText(String(cfgCloseMsg), font, maxW, lines, 10);
+  if (n > 10 || y + n * lh > bottom) {
+    font = 2; lh = 20;
+    n = wrapText(String(cfgCloseMsg), font, maxW, lines, 10);
+    if (n > 10) n = 10;
+  }
+  tft.setTextColor(TFT_WHITE, COL_BG);
+  for (int i = 0; i < n && y + lh <= bottom + 4; i++, y += lh)
+    tft.drawString(fitWidth(lines[i], font, maxW), 12, y, font);
+
+  tft.fillRoundRect(SCREEN_W - 92, SCREEN_H - 34, 82, 28, 6, 0x0340);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(TFT_WHITE, 0x0340);
+  tft.drawString("OK", SCREEN_W - 51, SCREEN_H - 20, 2);
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(TFT_DARKGREY, COL_BG);
+  tft.drawString("tap to close", 12, SCREEN_H - 27, 2);
+}
+
+void enterClosing() {
+  uiMode = UI_CLOSING;
+  uiModeAt = millis();
+  drawSplash("Checking the printers...");
+  pollAllPrinters();
+  drawClosing();
+}
+
+// Send to every configured chat. Unlike sendTelegram(), this does NOT store the text as the
+// last state message (the box restores OPEN/CLOSED from that on boot).
+bool sendTelegramAllChats(const String& text) {
+  if (!bot) return false;
+  String ids = String(cfgChatIds);
+  bool anyOk = false;
+  int start = 0;
+  while (true) {
+    int comma = ids.indexOf(',', start);
+    String id = ids.substring(start, comma == -1 ? ids.length() : comma);
+    id.trim();
+    if (id.length() > 0) {
+      bool ok = bot->sendMessage(id.c_str(), text, "");
+      Serial.printf("[KX] TG %s → %s\n", ok ? "OK" : "FAILED", id.c_str());
+      anyOk |= ok;
+    }
+    if (comma == -1) break;
+    start = comma + 1;
+  }
+  return anyOk;
+}
+
+// ── still-open reminder ───────────────────────
+bool sendTelegramFirstChat(const String& text) {
+  String ids = String(cfgChatIds);
+  int comma = ids.indexOf(',');
+  String id = ids.substring(0, comma == -1 ? ids.length() : comma);
+  id.trim();
+  if (!bot || id.length() == 0) return false;
+  bool ok = bot->sendMessage(id.c_str(), text, "");
+  Serial.printf("[KX] reminder → %s: %s\n", id.c_str(), ok ? "OK" : "FAILED");
+  return ok;
+}
+
+void drawReminder() {
+  tft.setTextSize(1);
+  tft.fillScreen(TFT_MAROON);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(TFT_WHITE, TFT_MAROON);
+  tft.drawString("Still open?", SCREEN_W / 2, 80, 4);
+  tft.drawString("If everyone has left,", SCREEN_W / 2, 124, 2);
+  tft.drawString("flip the switch to CLOSED.", SCREEN_W / 2, 144, 2);
+  tft.setTextColor(TFT_LIGHTGREY, TFT_MAROON);
+  tft.drawString("tap to dismiss", SCREEN_W / 2, 200, 1);
+  tft.setTextDatum(TL_DATUM);
+}
+
+void checkReminder() {
+  if (cfgRemindHour < 0 || !toggleState || uiMode != UI_MAIN || !(ntpSynced && isTimeValid())) return;
+  time_t now = time(nullptr);
+  struct tm* t = localtime(&now);
+  if (t->tm_hour != cfgRemindHour || t->tm_min >= 30 || remindedYday == t->tm_yday) return;
+  remindedYday = t->tm_yday;
+  uiMode = UI_REMINDER;
+  uiModeAt = millis();
+  drawReminder();
+  char msg[160];
+  snprintf(msg, sizeof(msg), "Still open at %02d:%02d? If everyone has left, please flip the switch at the door to CLOSED.",
+           t->tm_hour, t->tm_min);
+  sendTelegramFirstChat(msg);
+}
+
+// ── glue ──────────────────────────────────────
+void handleTouch(int x, int y) {
+  switch (uiMode) {
+    case UI_PICKER:    pickerTouch(x, y); break;
+    case UI_CUSTOM:    customTouch(x, y); break;
+    case UI_CLOSING:   exitToMain(); break;
+    case UI_REMINDER:  exitToMain(); break;
+    case UI_MAIN:
+      if (toggleState && y >= Y_BADGE_TOP && y <= Y_BADGE_TOP + Y_BADGE_H) enterPicker();
+      break;
+  }
+}
+
+void onToggled(bool nowOpen) {
+  untilKind = UK_NONE;
+  awayActive = false;
+  if (nowOpen) enterPicker();
+  else enterClosing();
+}
+
+void kunzExtrasTick() {
+  unsigned long now = millis();
+
+  // touch, edge-detected; the first tap on a dimmed screen only wakes it
+  static bool wasTouched = false;
+  bool touched = ts.touched();
+  if (touched && !wasTouched) {
+    lastActivityAt = now;
+    if (dimmed) {
+      ledcWrite(BL_PWM_CHANNEL, cfgBlFull);
+      dimmed = false;
+    } else {
+      int x, y; getTouchXY(x, y);
+      handleTouch(x, y);
+    }
+  }
+  wasTouched = touched;
+
+  // views time out back to the main screen; keep the screen awake while one is up
+  if (uiMode == UI_PICKER    && now - uiModeAt > 45000UL)  exitToMain();
+  if (uiMode == UI_CUSTOM    && now - uiModeAt > 60000UL)  exitToMain();
+  if (uiMode == UI_CLOSING   && now - uiModeAt > 120000UL) exitToMain();
+  if (uiMode != UI_MAIN) lastActivityAt = now;
+
+  // blink: reminder (screen + red LED), closing message with a printer warning (red LED)
+  static unsigned long lastBlink = 0;
+  static bool blinkOn = false;
+  if ((uiMode == UI_REMINDER || (uiMode == UI_CLOSING && closingWarn)) && now - lastBlink >= 450) {
+    lastBlink = now;
+    blinkOn = !blinkOn;
+    digitalWrite(LED_GREEN, HIGH);
+    digitalWrite(LED_BLUE,  HIGH);
+    digitalWrite(LED_RED,   blinkOn ? LOW : HIGH);
+    if (uiMode == UI_REMINDER) ledcWrite(BL_PWM_CHANNEL, blinkOn ? cfgBlFull : cfgBlDim);
+  }
+
+  // printer status: one printer every 10 s, round robin
+  static unsigned long lastPoll = 0;
+  static int nextPrinter = 0;
+  if (printerCount > 0 && (uiMode == UI_MAIN || uiMode == UI_PICKER || uiMode == UI_CUSTOM) && now - lastPoll >= 10000UL) {
+    lastPoll = now;
+    int i = nextPrinter;
+    nextPrinter = (nextPrinter + 1) % printerCount;
+    pollPrinter(i);
+    drawPrinterRow(i);
+  }
+
+  // the break is over: back to the "until"/"since" text on the screen and on kunz.im
+  if (awayActive && (long)(millis() - awayUntilMs) >= 0) {
+    awayActive = false;
+    if (uiMode == UI_MAIN) { drawFrame(toggleState); invalidateLiveCache(); updateLiveZones(); }
+    if (strlen(cfgCfQueueUrl) > 0) sendToCloudflareQueue(true);
+  }
+
+  // the "open until" time has passed: back to "open since …" on the screen and on kunz.im
+  if (toggleState && untilPassed()) {
+    untilKind = UK_NONE;
+    if (uiMode == UI_MAIN) { drawFrame(toggleState); invalidateLiveCache(); updateLiveZones(); }
+    if (strlen(cfgCfQueueUrl) > 0) sendToCloudflareQueue(true);
+  }
+
+  checkReminder();
+}
 
 // ─────────────────────────────────────────────
 // Access Point setup mode
@@ -780,6 +1799,7 @@ void startAPMode() {
 
 void setup() {
   Serial.begin(115200);
+  Serial.printf("[Init] Kunz firmware %s\n", KUNZ_FW);
 
   pinMode(LED_RED,   OUTPUT); digitalWrite(LED_RED,   HIGH);
   pinMode(LED_GREEN, OUTPUT); digitalWrite(LED_GREEN, HIGH);
@@ -907,28 +1927,31 @@ void loop() {
 
   if (otaInProgress) return;
 
-  // 1-second clock/elapsed tick
+  // 1-second clock/elapsed tick (not while a full-screen view is up)
   static unsigned long lastTick = 0;
   if (millis() - lastTick >= 1000) {
     lastTick = millis();
-    updateLiveZones();
+    if (uiMode == UI_MAIN || uiMode == UI_PICKER || uiMode == UI_CUSTOM) updateLiveZones();
   }
 
-  // Backlight dimming after inactivity
-  static bool dimmed = false;
+  // Printers, touch, "open until" picker, closing message, still-open reminder
+  kunzExtrasTick();
+
+  // Periodic Cloudflare Queue publish
+  static unsigned long lastCfSend = 0;
+  unsigned long cfIntervalMs = (unsigned long)cfgCfQueueSec * 1000UL;
+  if (strlen(cfgCfQueueUrl) > 0 && millis() - lastCfSend >= cfIntervalMs) {
+    lastCfSend = millis();
+    sendToCloudflareQueue(toggleState);
+  }
+
+  // Backlight dimming after inactivity (touch wake is handled in kunzExtrasTick)
   if (!dimmed && millis() - lastActivityAt >= get_value()) {
     Serial.printf("[DIM] Dimming backlight after %lu ms of inactivity\n", millis() - lastActivityAt);
     ledcWrite(BL_PWM_CHANNEL, cfgBlDim);
     dimmed = true;
   }
 
-  // Wake screen on touch
-  if (dimmed && ts.touched()) {
-    Serial.println("[DIM] Waking backlight (touch)");
-    ledcWrite(BL_PWM_CHANNEL, cfgBlFull);
-    dimmed = false;
-    lastActivityAt = millis();
-  }
 
   // Physical latching switch on cfgBtnPin: LOW = OPEN, HIGH = CLOSED
   static bool lastPinVal = HIGH;
@@ -977,6 +2000,15 @@ void loop() {
     invalidateLiveCache();
     updateLiveZones();
   }
+
+  // Publish new state to Cloudflare Queue immediately on toggle
+  if (strlen(cfgCfQueueUrl) > 0) {
+    sendToCloudflareQueue(toggleState);
+    lastCfSend = millis();  // reset periodic timer so we don't double-send
+  }
+
+  // OPEN → "open until?" picker; CLOSED → last-one-out message with live printer check
+  onToggled(toggleState);
 }
 
 /*
